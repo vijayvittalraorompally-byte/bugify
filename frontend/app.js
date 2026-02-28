@@ -138,8 +138,15 @@ async function rewriteCode() {
     document.getElementById('reviewSpinner').style.display = 'none';
     const oc = document.getElementById('originalCode'); oc.textContent = code; oc.className = `language-${lang.toLowerCase()}`; hljs.highlightElement(oc);
     const rc = document.getElementById('rewrittenCode'); rc.textContent = d.rewritten_code; rc.className = `language-${lang.toLowerCase()}`; hljs.highlightElement(rc);
-    document.getElementById('diffViewer').innerHTML = d.diff_lines.map(l => { const c = l.type === 'add' ? 'diff-add' : l.type === 'remove' ? 'diff-remove' : 'diff-same'; const p = l.type === 'add' ? '+' : l.type === 'remove' ? '-' : ' '; return `<div class="${c}" style="padding:1px 8px">${p} ${l.content.replace(/</g, '&lt;')}</div>`; }).join('');
-    document.getElementById('improvementsGrid').innerHTML = d.improvements.map((imp, i) => `<div style="background:#080D1A;border:1px solid #1E293B;border-radius:8px;padding:12px"><span style="color:#A78BFA;font-weight:600">Improvement ${i + 1}:</span><p style="color:#94A3B8;font-size:.82rem;margin:4px 0 0">${imp}</p></div>`).join('') || '<span style="color:#334155;font-size:.82rem">None listed</span>';
+    document.getElementById('diffViewer').innerHTML = d.diff_lines.map(l => {
+      const c = l.type === 'add' ? 'diff-add' : l.type === 'remove' ? 'diff-remove' : 'diff-same';
+      const p = l.type === 'add' ? '+' : l.type === 'remove' ? '-' : ' ';
+      let html = `<div class="${c}" style="padding:1px 8px">${p} ${l.content.replace(/</g, '&lt;')}</div>`;
+      if (l.explanation) {
+        html += `<div style="background:rgba(167, 139, 250, 0.1); border-left: 2px solid #A78BFA; color:#A78BFA; font-size:.72rem; padding:4px 8px 4px 16px; font-style:italic; margin-bottom: 2px;"><i class="fas fa-info-circle"></i> ${l.explanation.replace(/</g, '&lt;')}</div>`;
+      }
+      return html;
+    }).join('');
     document.getElementById('explanationText').textContent = d.explanation;
     // switch to rewrite panel
     const rewriteBtn = document.querySelector('[data-panel="rewrite-panel"]'); if (rewriteBtn) switchPanel(rewriteBtn);
@@ -201,13 +208,20 @@ async function generateCode() {
           } catch (e) { }
         }
       }
+      // Show copy button after streaming done
+      const copyRow = document.getElementById('copyBtnRow');
+      if (copyRow) copyRow.style.display = 'flex';
+      historyEl.scrollTop = historyEl.scrollHeight;
     } else {
       const d = await res.json();
-      historyEl.innerHTML += `<div class="chat-bubble ai-bubble"><span style="display:flex; align-items:center; gap:8px; margin-bottom:4px; font-weight:600; color:#A78BFA"><i class="fas fa-robot"></i> Bugify AI</span><div class="msg-content">${marked.parse(d.generated_code || d.text || 'Done.')}</div></div>`;
+      historyEl.innerHTML += `<div class="chat-bubble ai-bubble"><span style="display:flex; align-items:center; gap:8px; margin-bottom:4px; font-weight:600; color:var(--accent)"><i class="fas fa-robot"></i> Bugify AI</span><div class="msg-content">${marked.parse(d.generated_code || d.text || 'Done.')}</div></div>`;
       document.querySelectorAll('.ai-bubble pre code').forEach(el => {
         if (!el.dataset.highlighted) hljs.highlightElement(el);
       });
       historyEl.scrollTop = historyEl.scrollHeight;
+      // Show copy button
+      const copyRow2 = document.getElementById('copyBtnRow');
+      if (copyRow2) copyRow2.style.display = 'flex';
     }
   } catch (e) {
     historyEl.innerHTML += `<div class="chat-bubble ai-bubble" style="color:#F87171">Error: ${e.message}</div>`;
@@ -217,13 +231,41 @@ async function generateCode() {
   }
 }
 
+// ============ COPY LATEST CODE ============
+function copyLatestCode() {
+  // Get all code blocks from AI bubbles, take the last one
+  const codeBlocks = document.querySelectorAll('#chatHistory .ai-bubble pre code');
+  let text = '';
+  if (codeBlocks.length > 0) {
+    text = codeBlocks[codeBlocks.length - 1].innerText;
+  } else {
+    // Fallback: copy all AI bubble text
+    const bubbles = document.querySelectorAll('#chatHistory .ai-bubble .msg-content');
+    if (bubbles.length > 0) text = bubbles[bubbles.length - 1].innerText;
+  }
+  if (!text) { alert('No code to copy yet!'); return; }
+  navigator.clipboard.writeText(text).then(() => {
+    const btn = document.querySelector('.copy-code-btn');
+    const orig = btn.innerHTML;
+    btn.innerHTML = '<i class="fas fa-check"></i> Copied!';
+    btn.style.background = 'var(--green)';
+    btn.style.color = '#fff';
+    setTimeout(() => { btn.innerHTML = orig; btn.style.background = ''; btn.style.color = ''; }, 1800);
+  });
+}
+
 // ============ AST ============
 async function runAST() {
   const code = getCode(); if (!code.trim()) { alert('Paste code in the Review tab first'); return; }
   spin('astSpinner', true); showEl('astResults', false);
   try {
     const res = await fetch('/api/ast-analyze', { method: 'POST', headers: authH(), body: JSON.stringify({ code, language: getLang() }) });
-    const d = await res.json(); spin('astSpinner', false); showEl('astResults', true);
+    const d = await res.json(); spin('astSpinner', false);
+    if (d.error) {
+      alert('AST Analysis Error: ' + d.error);
+      return;
+    }
+    showEl('astResults', true);
     const m = d.metrics;
     document.getElementById('ast-loc').textContent = m.loc;
     document.getElementById('ast-fns').textContent = m.function_count;
@@ -300,7 +342,12 @@ async function runTimeComplexity() {
   spin('timeSpinner', true); showEl('timeResults', false);
   try {
     const res = await fetch('/api/time-complexity', { method: 'POST', headers: authH(), body: JSON.stringify({ code, language: getLang() }) });
-    const d = await res.json(); spin('timeSpinner', false); showEl('timeResults', true);
+    const d = await res.json(); spin('timeSpinner', false);
+    if (d.error) {
+      alert('Time Complexity Error: ' + d.error);
+      return;
+    }
+    showEl('timeResults', true);
 
     const timeVal = typeof d.time_complexity === 'string' ? d.time_complexity : (d.time_complexity?.overall || d.time_complexity?.worst || JSON.stringify(d.time_complexity) || 'O(N)');
     const spaceVal = typeof d.space_complexity === 'string' ? d.space_complexity : (d.space_complexity?.overall || JSON.stringify(d.space_complexity) || 'O(1)');

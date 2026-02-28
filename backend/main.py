@@ -142,20 +142,18 @@ async def review_code_stream(req: CodeRequest):
 @app.post("/api/rewrite")
 async def rewrite_code(req: CodeRequest):
     if not client:
-        return {"rewritten_code": req.code, "diff_lines": [], "improvements": ["API key missing"], "explanation": ""}
+        return {"rewritten_code": req.code, "diff_lines": [], "explanation": ""}
     try:
         prompt = (
-            f"Rewrite the following {req.language} code to fix bugs, improve security, and follow best practices.\n\n"
+            f"Rewrite the following {req.language} code to fix bugs, structure it better, improve security, and follow best practices.\n\n"
             f"```{req.language}\n{req.code}\n```\n\n"
             "Reply using EXACTLY this format — no extra text outside:\n"
             "---REWRITTEN---\n"
-            f"```{req.language}\n<the improved code here>\n```\n"
-            "---IMPROVEMENTS---\n"
-            "1. <first improvement>\n"
-            "2. <second improvement>\n"
-            "(max 6 items)\n"
-            "---EXPLANATION---\n"
-            "<1-2 sentence summary of what changed and why>"
+            f"```{req.language}\n<the completely improved code here>\n```\n"
+            "---EXPLANATIONS---\n"
+            "[ {\"line_snippet\": \"<a short unique snippet of the new code line>\", \"explanation\": \"<Why this line was changed or added>\"}, ... ]\n"
+            "---SUMMARY---\n"
+            "<1-2 sentence summary of all changes made>"
         )
         resp = client.chat.completions.create(
             messages=[{"role": "user", "content": prompt}],
@@ -164,54 +162,68 @@ async def rewrite_code(req: CodeRequest):
         raw = resp.choices[0].message.content.strip()
 
         import re as _re
-        # Extract sections
+        import difflib
+
         def extract(tag_start, tag_end, text):
             pat = _re.compile(rf'{tag_start}(.*?){tag_end}', _re.DOTALL)
             m = pat.search(text)
             return m.group(1).strip() if m else ''
 
-        code_section  = extract(r'---REWRITTEN---', r'---IMPROVEMENTS---', raw)
-        impr_section  = extract(r'---IMPROVEMENTS---', r'---EXPLANATION---', raw)
-        expl_section  = raw.split('---EXPLANATION---')[-1].strip() if '---EXPLANATION---' in raw else ''
+        code_section  = extract(r'---REWRITTEN---', r'---EXPLANATIONS---', raw)
+        expl_section  = extract(r'---EXPLANATIONS---', r'---SUMMARY---', raw)
+        summary_section  = raw.split('---SUMMARY---')[-1].strip() if '---SUMMARY---' in raw else ''
 
         # Strip code fences from code_section
         rewritten = _re.sub(r'^```[a-z]*\n?', '', code_section, flags=_re.IGNORECASE).strip()
         rewritten = _re.sub(r'\n?```$', '', rewritten).strip()
         if not rewritten:
             rewritten = req.code  # fallback
+            
+        # Parse explanations JSON
+        explanations = []
+        try:
+            # clean up markdown from JSON block
+            clean_json = _re.sub(r'^```[a-z]*\n?', '', expl_section, flags=_re.IGNORECASE).strip()
+            clean_json = _re.sub(r'\n?```$', '', clean_json).strip()
+            explanations = json.loads(clean_json)
+        except:
+            pass # ignore parse errors for explanations
 
-        # Parse improvements list
-        improvements = []
-        for line in impr_section.splitlines():
-            line = line.strip()
-            cleaned = _re.sub(r'^[0-9]+\.\s*', '', line).strip()
-            if cleaned:
-                improvements.append(cleaned)
-        improvements = improvements[:6]
-
-        # Build diff
+        # Build accurate diff using difflib
         orig_lines = req.code.splitlines()
         new_lines = rewritten.splitlines()
-        diff = []
-        new_set = set(new_lines)
-        orig_set = set(orig_lines)
-        for l in orig_lines:
-            if l in new_set:
-                diff.append({"type": "same", "content": l})
-            else:
-                diff.append({"type": "remove", "content": l})
-        for l in new_lines:
-            if l not in orig_set:
-                diff.append({"type": "add", "content": l})
+        
+        diff_lines = []
+        d = difflib.ndiff(orig_lines, new_lines)
+        for raw_line in d:
+            line_str = str(raw_line)
+            code_line = line_str[2:]
+            typ = "same"
+            if line_str.startswith("- "): typ = "remove"
+            elif line_str.startswith("+ "): typ = "add"
+            elif line_str.startswith("? "): continue # skip intra-line diff highlights
+            
+            # Find matching explanation if this line was added or changed (we match against the new code)
+            expl_text = ""
+            if typ == "add" and explanations:
+                for ex in explanations:
+                    if ex.get("line_snippet") and ex["line_snippet"].strip() in code_line:
+                        expl_text = ex.get("explanation", "")
+                        break
+            
+            diff_lines.append({
+                "type": typ,
+                "content": code_line,
+                "explanation": expl_text
+            })
 
         return {
             "rewritten_code": rewritten,
-            "diff_lines": diff,
-            "improvements": improvements if improvements else ["Code improved for best practices."],
-            "explanation": expl_section or "Code has been rewritten with improvements.",
+            "diff_lines": diff_lines,
+            "explanation": summary_section or "Code has been rewritten with improvements.",
         }
     except Exception as e:
-        return {"rewritten_code": req.code, "diff_lines": [], "improvements": [f"Error: {str(e)}"], "explanation": ""}
+        return {"rewritten_code": req.code, "diff_lines": [], "explanation": f"Error: {str(e)}"}
 
 def _groq_json(prompt: str) -> dict:
     """Call Groq and parse JSON response robustly."""
@@ -240,7 +252,11 @@ async def ast_analyze(req: CodeRequest):
     loc = len([l for l in lines if l.strip() and not l.strip().startswith('#')])
     try:
         prompt = (
-            f"Analyze this {req.language} code and return ONLY JSON with this exact structure:\n"
+            f"You are a strict code parser. Analyze this {req.language} code for syntax errors.\n"
+            f"CRITICAL INSTRUCTION: If the code is incomplete, has syntax errors, or is fundamentally broken, you MUST return ONLY this exact JSON:\n"
+            f"{{\"error\": \"Code contains syntax errors. Please fix them before analysis.\"}}\n\n"
+            f"DO NOT return the metrics structure if the code is invalid.\n"
+            f"If the code IS perfectly valid, return ONLY JSON with this exact structure:\n"
             '{"metrics":{"loc":NUMBER,"function_count":NUMBER,"class_count":NUMBER,"import_count":NUMBER,"complexity_score":NUMBER,"complexity_label":"Low|Medium|High"},'
             '"functions":[{"name":"str","line":NUMBER,"complexity":NUMBER,"has_docstring":true|false,"args":["str"]}],'
             '"classes":[{"name":"str","line":NUMBER,"methods":["str"]}],'
@@ -287,7 +303,10 @@ async def time_complexity(req: CodeRequest):
         return {"time_complexity": "Unknown", "space_complexity": "Unknown", "explanation": "API key missing."}
     try:
         prompt = (
-            f"Analyze the time and space complexity of this {req.language} code. Return ONLY JSON:\n"
+            f"You are a strict code parser. Analyze the time and space complexity of this {req.language} code.\n"
+            f"CRITICAL INSTRUCTION: If the code is incomplete, has syntax errors, or is fundamentally broken, you MUST return ONLY this exact JSON:\n"
+            f"{{\"error\": \"Code contains syntax errors. Please fix them before analysis.\"}}\n\n"
+            f"If the code IS perfectly valid, return ONLY JSON with this exact structure:\n"
             '{"time_complexity":"O(...)","space_complexity":"O(...)","explanation":"str"}\n\n'
             f'Code:\n```\n{req.code}\n```\nReturn ONLY JSON. Be specific per function if multiple.'
         )
